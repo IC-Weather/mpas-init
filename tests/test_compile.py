@@ -47,12 +47,13 @@ def test_dynamo_captures_surface_calendar_and_static_inventory():
 
     source, static = small_surface_inputs()
     evaluate = lambda fields: initialize_surface(replace(source, fields=fields), static)
-    compiled = torch.compile(evaluate, backend="eager", fullgraph=True)
-    for offset in (0., 1.):
-        fields = {**source.fields, "soil_temperature": source.fields["soil_temperature"] + offset}
-        actual, expected = compiled(fields), evaluate(fields)
-        assert actual.keys() == expected.keys()
-        for name in expected:
-            assert torch.equal(actual[name], expected[name]), name
-    with pytest.raises(RuntimeError, match="nonfinite surface source"):
-        compiled({**source.fields, "soil_temperature": torch.full_like(source.fields["soil_temperature"], float("nan"))})
+    with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
+        compiled = torch.compile(evaluate, backend="eager", fullgraph=True)
+        for offset in (0., 1.):
+            fields = {**source.fields, "soil_temperature": source.fields["soil_temperature"] + offset}
+            actual, expected = compiled(fields), evaluate(fields)
+            assert actual.keys() == expected.keys()
+            for name in expected:
+                assert torch.equal(actual[name], expected[name]), name
+        with pytest.raises(RuntimeError, match="nonfinite surface source"):
+            compiled({**source.fields, "soil_temperature": torch.full_like(source.fields["soil_temperature"], float("nan"))})

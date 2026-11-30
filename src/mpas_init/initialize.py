@@ -5,6 +5,7 @@ from dataclasses import dataclass, fields as dataclass_fields
 import torch
 from torch import Tensor
 
+from mpas_init._cold_start import cold_start_zeros
 from mpas_init.mesh import GlobalStatic
 from mpas_init.netcdf import PressureLevelSource
 from mpas_init.reconstruction import reconstruct_wind, vector_geometry
@@ -81,8 +82,13 @@ def prepare_dycore_geometry(static: GlobalStatic, *, n_levels: int = 55,
 
 def initialize_dycore(source: PressureLevelSource, static: GlobalStatic, *,
                        n_levels: int = 55, model_top: float = 30000.0,
-                       geometry: DycoreGeometry | None = None) -> dict[str, Tensor]:
-    """Build dycore fields only. Surface/soil and coupled physics are not claimed."""
+                       geometry: DycoreGeometry | None = None,
+                       compact_defaults: bool = False) -> dict[str, Tensor]:
+    """Build dycore fields; compact defaults are read-only serialization buffers.
+
+    The default retains independent writable cold-start fields. Clone a compact
+    field before mutation. Surface/soil and coupled physics are not claimed.
+    """
     if n_levels < 3 or not 0 < model_top <= 30000.0:
         raise ValueError("requires at least three levels and a model top within (0, 30000] m")
     f, mesh = static.fields, static.connectivity
@@ -106,10 +112,8 @@ def initialize_dycore(source: PressureLevelSource, static: GlobalStatic, *,
               **{name: state[name] for name in keep}, "u": wind, "w": w}
     fields["rdzu"] = torch.cat((grid["ter"].new_zeros(1), 1.0 / grid["dzu"][1:]))
     # The native dry-dycore profile uses the source's no-cloud cold start.
-    for name in ("qc", "qr", "qi", "qs", "qg"):
-        fields[name] = torch.zeros_like(state["qv"])
-    fields["dss"] = torch.zeros_like(state["qv"])
-    fields["t_init"] = torch.zeros_like(state["qv"])
+    for name in ("qc", "qr", "qi", "qs", "qg", "dss", "t_init"):
+        fields[name] = cold_start_zeros(state["qv"], state["qv"].shape, compact=compact_defaults)
     for name in ("u_init", "v_init", "qv_init"):
         fields[name] = grid["ter"].new_zeros(n_levels)
     return fields

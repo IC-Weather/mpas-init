@@ -3,6 +3,7 @@
 import torch
 from torch import Tensor
 
+from mpas_init._cold_start import cold_start_zeros
 from mpas_init.netcdf import OzoneSource, PressureLevelSource, same_forecast_identity
 
 
@@ -106,7 +107,7 @@ def vertical_log_pressure(pressure: Tensor, profiles: Tensor, target: Tensor, *,
 
 def initialize_ufs_tracers(source: OzoneSource, atmosphere: PressureLevelSource,
                             dycore: dict[str, Tensor], *, extension: str = "reject", polar_extension: str = "reject",
-                            negative_source: str = "reject") -> dict[str, Tensor]:
+                            negative_source: str = "reject", compact_defaults: bool = False) -> dict[str, Tensor]:
     """Add native dry-air ozone, zero ni/nr, and the original float32 MYNN seed.
 
     This is the existing R4 no-analyzed-cloud cold-start contract, not a complete
@@ -114,6 +115,7 @@ def initialize_ufs_tracers(source: OzoneSource, atmosphere: PressureLevelSource,
     Discrete stencil choices and endpoint clipping have no cross-boundary AD claim.
     Explicit legacy source policy preserves signed source samples, as the original
     adapter does. Both policies require finite, nonnegative initialized ozone.
+    Compact defaults are read-only serialization buffers; clone before mutation.
     """
     if negative_source not in ("reject", "legacy"):
         raise ValueError("ozone negative source policy must be reject or legacy")
@@ -198,4 +200,5 @@ def initialize_ufs_tracers(source: OzoneSource, atmosphere: PressureLevelSource,
     ozone = vertical_log_pressure(source_pressure, profiles, pressure, extension=extension)
     torch._assert_async((torch.isfinite(ozone) & (ozone >= 0)).all(), "invalid initialized ozone")
     seed = pressure.new_tensor(1.0e-4, dtype=torch.float32).to(pressure.dtype).expand_as(pressure)
-    return {"o3mr": ozone, "ni": torch.zeros_like(pressure), "nr": torch.zeros_like(pressure), "sgs_tke": seed}
+    return {"o3mr": ozone, **{name: cold_start_zeros(pressure, pressure.shape, compact=compact_defaults)
+                             for name in ("ni", "nr")}, "sgs_tke": seed}

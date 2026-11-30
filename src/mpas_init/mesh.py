@@ -8,6 +8,8 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from mpas_init._file_format import netcdf_format
+from mpas_init._netcdf_schema import reserve_header
 from mpas_init.gwd import CLASSIC_FIELDS
 from mpas_init.ugwp import UGWP_FIELDS
 from mpas_init.profiles import NATIVE_GWD_FIELDS
@@ -397,9 +399,17 @@ def write_static(path: str | Path, static: GlobalStatic, *, surface: dict[str, T
     if ugwp is not None:
         _validate_ugwp(ugwp,static.sizes["nCells"])
     path = Path(path)
-    dataset = Dataset(path, "w", clobber=False, format="NETCDF3_64BIT_OFFSET")
+    storage_fields = dict(static.fields)
+    for collection in (surface, climatology, classic_gwd, ugwp):
+        if collection is not None:
+            storage_fields.update(collection)
+    if soil_temperature is not None:
+        storage_fields["soiltemp"] = soil_temperature
+    dataset = Dataset(path, "w", clobber=False, format=netcdf_format(storage_fields))
     try:
         with dataset as ds:
+            ds.set_fill_off()
+            pending = []
             # Native input streams require R3 even when this static subset has no vector variable.
             for name in sorted({dim for dims in static.dimensions.values() for dim in dims} | {"R3"}):
                 ds.createDimension(name, 3 if name == "R3" else static.sizes[name])
@@ -409,7 +419,9 @@ def write_static(path: str | Path, static: GlobalStatic, *, surface: dict[str, T
                           "history": "mpas-init PyTorch global mesh and native terrain preparation"})
             for name, value in static.fields.items():
                 variable = ds.createVariable(name, "f8" if value.is_floating_point() else "i4", static.dimensions[name])
-                variable[:] = value.detach().cpu().numpy()
+                if not pending:
+                    reserve_header(ds)
+                pending.append((variable, value, False))
             if surface is not None:
                 ds.createDimension("nlcat", n_land)
                 ds.createDimension("nscat", n_soil)
@@ -417,17 +429,16 @@ def write_static(path: str | Path, static: GlobalStatic, *, surface: dict[str, T
                 for name, value in surface.items():
                     dtype = ("f4" if value.dtype == torch.float32 else "f8") if name.endswith("f") else "i4"
                     variable = ds.createVariable(SURFACE_NAMES[name], dtype, SURFACE_DIMENSIONS[name])
-                    array = value.detach().cpu().numpy()
-                    variable[:] = array.T if name.endswith("f") else array
+                    pending.append((variable, value, name.endswith("f")))
                 chars = np.full(64, b" ", dtype="S1")
                 encoded = landuse_name.encode("ascii")
                 chars[:len(encoded)] = np.frombuffer(encoded, dtype="S1")
-                ds.createVariable("mminlu", "S1", ("StrLen",))[:] = chars
+                pending.append((ds.createVariable("mminlu", "S1", ("StrLen",)), chars, False))
                 ice, water = (24, 16) if landuse_name == "USGS" else (15, 17)
                 for name, value in (("isice_lu", ice), ("iswater_lu", water)):
                     variable = ds.createVariable(name, "i4", ())
                     variable.units = "unitless"
-                    variable.assignValue(value)
+                    pending.append((variable, value, False))
             if climatology is not None:
                 ds.mpas_init_profile = "global-dycore-category-climatology-static"
                 ds.createDimension("nMonths", 12)
@@ -435,25 +446,29 @@ def write_static(path: str | Path, static: GlobalStatic, *, surface: dict[str, T
                     variable = ds.createVariable(name, "f4" if value.dtype == torch.float32 else "f8",
                                                   CLIMATOLOGY_DIMENSIONS[name])
                     variable.units = CLIMATOLOGY_UNITS[name]
-                    variable[:] = value.detach().cpu().numpy().T
+                    pending.append((variable, value, True))
             if soil_temperature is not None:
                 ds.mpas_init_profile = ("global-dycore-category-climatology-soil-static" if climatology is not None
                                         else "global-dycore-category-soil-static")
                 variable = ds.createVariable("soiltemp", "f4" if soil_temperature.dtype == torch.float32 else "f8", ("nCells",))
                 variable.units = "K"
-                variable[:] = soil_temperature.detach().cpu().numpy()
+                pending.append((variable, soil_temperature, False))
             if classic_gwd is not None:
                 ds.mpas_init_profile = ds.mpas_init_profile.removesuffix("-static") + "-classic-gwd-static"
                 for name, value in classic_gwd.items():
                     variable = ds.createVariable(name, "f4" if value.dtype == torch.float32 else "f8", ("nCells",))
                     variable.units = CLASSIC_GWD_UNITS[name]
-                    variable[:] = value.detach().cpu().numpy()
+                    pending.append((variable, value, False))
             if ugwp is not None:
                 ds.mpas_init_profile = ds.mpas_init_profile.removesuffix("-static") + "-ugwp-static"
                 for name,value in ugwp.items():
                     variable = ds.createVariable(name,"f4" if value.dtype == torch.float32 else "f8",("nCells",))
                     variable.units = UGWP_UNITS[name]
-                    variable[:] = value.detach().cpu().numpy()
+                    pending.append((variable, value, False))
+            # Keep host copies bounded to one field, including GPU-backed inputs.
+            for variable, value, transpose in pending:
+                array = value.detach().cpu().numpy() if isinstance(value, Tensor) else value
+                variable[:] = array.T if transpose else array
     except BaseException:
         path.unlink(missing_ok=True)
         raise

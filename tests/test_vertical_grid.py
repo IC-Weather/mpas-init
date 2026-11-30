@@ -39,6 +39,29 @@ def test_flat_global_grid_and_metrics():
     torch.testing.assert_close(output["cf1"] + output["cf2"] + output["cf3"], zw.new_tensor(1.0))
 
 
+def test_smoothing_strength_keeps_source_division(monkeypatch):
+    mesh = tetrahedron()
+    mesh = GlobalConnectivity(mesh.cells_on_cell, mesh.edges_on_cell,
+                              mesh.n_edges_on_cell, torch.full_like(mesh.dc_edge, 14874.35889433285),
+                              mesh.dv_edge, mesh.cells_on_edge)
+    observed = []
+    minimum = torch.minimum
+
+    def capture(first, second):
+        if not observed:
+            observed.append(second.clone())
+        return minimum(first, second)
+
+    monkeypatch.setattr(torch, "minimum", capture)
+    terrain = torch.zeros(4, dtype=torch.float64)
+    vertical_grid(terrain, mesh, tc_interfaces(3, terrain.new_tensor(30000.0)), n_smooth=0)
+    mean = mesh.mean_dc()
+    expected = mean.new_tensor([3000.0 / float(value) for value in mean])
+    torch.testing.assert_close(observed[0], expected, rtol=0, atol=0)
+    # The old operation must fail on this independently observed native operand.
+    assert torch.any(3000.0 / mean != expected)
+
+
 def test_terrain_gradient_independent_finite_difference():
     mesh = tetrahedron()
     terrain = torch.tensor([10.0, 100.0, 1800.0, 5000.0], dtype=torch.float64, requires_grad=True)

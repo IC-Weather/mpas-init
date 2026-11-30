@@ -57,10 +57,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Initialize global MPAS from complete CF NetCDF or isobaric GRIB atmospheres")
     parser.add_argument("--source", type=Path, nargs="+", required=True)
     parser.add_argument("--static", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True, action="append",
+                        help="New IC path; repeat with each --valid for an in-memory geometry-reusing batch")
     parser.add_argument("--mapping", type=Path, help="JSON mapping from CF standard names to source variable names")
-    parser.add_argument("--inventory", type=Path, help="Optional atmospheric mass/water JSON report; never applies a mass correction")
-    parser.add_argument("--valid", type=_utc_time, help="Select one valid time, with an explicit timezone")
+    parser.add_argument("--inventory", type=Path, action="append", help="Optional report path for each output; never applies a mass correction")
+    parser.add_argument("--valid", type=_utc_time, action="append", help="Select a valid time; repeat with each --output to reuse target geometry")
     parser.add_argument("--cycle", type=_utc_time, help="Select the forecast reference time when valid times repeat")
     parser.add_argument("--member", type=int, help="Select the integer realization label, not its array index")
     parser.add_argument("--hybrid-convention", choices=("ifs-vapour-only",),
@@ -108,16 +109,33 @@ def main() -> None:
         parser.error("--ufs-surface-source requires --profile native-noah or ufs-ms")
     if args.ufs_surface_mapping and not args.ufs_surface_source:
         parser.error("--ufs-surface-mapping requires --ufs-surface-source")
-    if args.inventory:
-        if args.inventory.resolve() == args.output.resolve():
-            parser.error("--inventory and --output must be different files")
-        for path in (args.output, args.inventory):
-            if path.exists() or path.is_symlink():
-                parser.error(f"output already exists: {path}")
-            if not path.parent.is_dir():
-                parser.error(f"output directory does not exist: {path.parent}")
+    dates = args.valid or [None]
+    if len(args.output) != len(dates):
+        parser.error("each --output requires one --valid in a batch")
+    inventories = args.inventory or [None] * len(dates)
+    if len(inventories) != len(dates):
+        parser.error("each output requires its own --inventory when reports are requested")
+    paths = args.output + (args.inventory or [])
+    if len({path.resolve() for path in paths}) != len(paths):
+        parser.error("--output and --inventory must name distinct files")
+    for path in paths:
+        if path.exists() or path.is_symlink():
+            parser.error(f"output already exists: {path}")
+        if not path.parent.is_dir():
+            parser.error(f"output directory does not exist: {path.parent}")
+    from mpas_init.initialize import prepare_dycore_geometry
+    from mpas_init.mesh import read_static
+
+    static = read_static(args.static)
+    geometry = prepare_dycore_geometry(static, n_levels=args.levels, model_top=args.top)
+    for valid, output, inventory in zip(dates, args.output, inventories):
+        case = argparse.Namespace(**{**vars(args), "valid": valid, "output": output, "inventory": inventory})
+        _initialize_case(case, static, geometry)
+
+
+def _initialize_case(args, static, geometry):
     from mpas_init.initialize import initialize_dycore
-    from mpas_init.mesh import read_static, read_surface_categories, read_climatology, read_soil_temperature, read_native_noah_static, read_ufs_static
+    from mpas_init.mesh import read_surface_categories, read_climatology, read_soil_temperature, read_native_noah_static, read_ufs_static
     from mpas_init.netcdf import read_atmosphere, read_surface, read_near_surface, read_ozone, read_ufs_surface
     from mpas_init.output import write_dycore
     from mpas_init.surface import initialize_surface
@@ -130,8 +148,8 @@ def main() -> None:
     selection = {"valid_time": args.valid, "reference_time": args.cycle, "member": args.member}
     source = read_atmosphere(args.source, mapping, include_relative_humidity=args.near_surface_source is not None,
                              hybrid_convention=args.hybrid_convention, **selection)
-    static = read_static(args.static)
-    fields = initialize_dycore(source, static, n_levels=args.levels, model_top=args.top)
+    fields = initialize_dycore(source, static, n_levels=args.levels, model_top=args.top,
+                               geometry=geometry, compact_defaults=True)
     surface, surface_declarations = None, None
     if args.surface_source:
         mapping = json.loads(args.surface_mapping.read_text()) if args.surface_mapping else None
@@ -157,11 +175,11 @@ def main() -> None:
         ozone = read_ozone(args.ozone_source, mapping, hybrid_convention=args.ozone_hybrid_convention, **selection)
         tracers = initialize_ufs_tracers(ozone, source, fields,
                                          extension=args.ozone_extension, polar_extension=args.ozone_polar_extension,
-                                         negative_source=args.ozone_negative_source)
+                                         negative_source=args.ozone_negative_source, compact_defaults=True)
     native, landuse_name = None, None
     if args.profile in ("native-noah", "ufs-ms"):
         profile_static, landuse_name = read_native_noah_static(args.static)
-        native = initialize_native_noah(profile_static, fields, landuse_name)
+        native = initialize_native_noah(profile_static, fields, landuse_name, compact_defaults=True)
     ufs_surface, ufs_surface_declarations = None, None
     if args.ufs_surface_source:
         mapping = json.loads(args.ufs_surface_mapping.read_text()) if args.ufs_surface_mapping else None

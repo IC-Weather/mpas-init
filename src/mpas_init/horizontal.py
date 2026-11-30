@@ -207,9 +207,13 @@ def _bfs_priority(dx: Tensor, dy: Tensor, width: int) -> Tensor:
             + 2 * (width - dx.abs()) + (dy > 0).to(torch.int64))
 
 
-def _search_missing(field: Tensor, x: Tensor, y: Tensor, start_x: int, start_y: int, missing: float,
-                    active: Tensor | None = None) -> Tensor:
-    """Original left/right/down/up FIFO search, including the queue after first discovery."""
+def _search_owners(field: Tensor, x: Tensor, y: Tensor, start_x: int, start_y: int, missing: float,
+                   active: Tensor | None) -> Tensor:
+    """Discrete FIFO ownership, including the queue after first discovery."""
+    targets = x
+    indices = (torch.arange(x.numel(), device=x.device) if active is None
+               else torch.nonzero(active, as_tuple=True)[0])
+    x, y = x.index_select(0, indices), y.index_select(0, indices)
     ny, nx = field.shape
     rows = torch.arange(ny, device=field.device)[:, None]
     cols = torch.arange(nx, device=field.device)[None, :]
@@ -224,8 +228,10 @@ def _search_missing(field: Tensor, x: Tensor, y: Tensor, start_x: int, start_y: 
     delta = torch.arange(1 - min(ny, nx), min(ny, nx), device=field.device)
     signs = x.new_tensor([-1, 1], dtype=torch.int64)
     outputs = []
-    offset = 0
-    for xx, yy in zip(x.split(128), y.split(128)):
+    # Static loop bounds also permit dynamic compaction inside a captured graph.
+    # Empty slices do no candidate arithmetic; each nonempty batch stays bounded.
+    for begin in range(0, targets.numel(), 128):
+        xx, yy = x[begin:begin + 128], y[begin:begin + 128]
         ix = torch.where(xx >= 0, torch.floor(xx + 0.5), torch.ceil(xx - 0.5)).to(torch.int64)
         iy = torch.where(yy >= 0, torch.floor(yy + 0.5), torch.ceil(yy - 0.5)).to(torch.int64)
         radius = radius_map[(iy - start_y).clamp(0, ny - 1), (ix - start_x).clamp(0, nx - 1)]
@@ -235,10 +241,10 @@ def _search_missing(field: Tensor, x: Tensor, y: Tensor, start_x: int, start_y: 
         along = delta[None, None, None, :].expand(shape)
         across = orthogonal[:, :, None, :] * signs[None, None, :, None]
         dx, dy = (across, along) if ny <= nx else (along, across)
-        dx, dy = dx.reshape(xx.numel(), -1), dy.reshape(xx.numel(), -1)
+        dx, dy = dx.reshape(xx.numel(), 4 * delta.numel()), dy.reshape(xx.numel(), 4 * delta.numel())
         columns, lines = ix[:, None] + dx, iy[:, None] + dy
         values = field[(lines - start_y).clamp(0, ny - 1), (columns - start_x).clamp(0, nx - 1)]
-        eligible = ((orthogonal >= 0)[:, :, None, :].expand(shape).reshape(xx.numel(), -1)
+        eligible = ((orthogonal >= 0)[:, :, None, :].expand(shape).reshape(xx.numel(), 4 * delta.numel())
                     & (columns >= start_x) & (columns < start_x + nx)
                     & (lines >= start_y) & (lines < start_y + ny) & (values != missing))
         order = _bfs_priority(dx, dy, nx)
@@ -246,9 +252,6 @@ def _search_missing(field: Tensor, x: Tensor, y: Tensor, start_x: int, start_y: 
         # No valid point lies inside the first Manhattan shell. Before stopping,
         # the native FIFO can enqueue only that shell and its immediate successor.
         first = torch.where(eligible[:, :2 * delta.numel()], order[:, :2 * delta.numel()], limit).amin(-1)
-        if active is not None:
-            first = torch.where(active[offset:offset + xx.numel()], first, limit)
-        offset += xx.numel()
         parent_x = torch.where(dy != 0, dx, dx - dx.sign())
         parent_y = torch.where(dy != 0, dy - dy.sign(), dy)
         queued = _bfs_priority(parent_x, parent_y, nx) <= first[:, None]
@@ -258,9 +261,51 @@ def _search_missing(field: Tensor, x: Tensor, y: Tensor, start_x: int, start_y: 
         minimum = torch.where(eligible, distance, torch.inf).amin(-1)
         selected = torch.where(eligible & (distance == minimum[:, None]), order, limit).argmin(-1)
         inside = ((ix >= start_x) & (ix < start_x + nx) & (iy >= start_y) & (iy < start_y + ny))
-        value = values.gather(1, selected[:, None]).squeeze(1)
-        outputs.append(torch.where(inside & (first != limit), value, missing))
-    return torch.cat((field.flatten()[:0], *outputs))
+        owner = ((lines - start_y) * nx + columns - start_x).gather(1, selected[:, None]).squeeze(1)
+        outputs.append(torch.where(inside & (first != limit), owner, -1))
+    owners = torch.cat((indices[:0], *outputs))
+    return torch.full_like(targets, -1, dtype=torch.int64).index_copy(0, indices, owners)
+
+
+class _SearchOwners(torch.autograd.Function):
+    """Integer ownership has no tangent; batch ragged selections through the same search.
+
+    PyTorch cannot vmap nonzero with per-member cardinalities. Only this discrete
+    ownership step needs a batching rule. Field gathers remain ordinary tensor AD.
+    """
+
+    @staticmethod
+    def forward(field, x, y, start_x, start_y, missing, active):
+        return _search_owners(field, x, y, start_x, start_y, missing, active)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        ctx.mark_non_differentiable(output)
+
+    @staticmethod
+    def backward(ctx, gradient):
+        return (None,) * 7
+
+    @staticmethod
+    def jvp(ctx, *tangents):
+        return None
+
+    @staticmethod
+    def vmap(info, in_dims, *inputs):
+        outputs = []
+        for member in range(info.batch_size):
+            values = tuple(value if axis is None else value.select(axis, member)
+                           for value, axis in zip(inputs, in_dims))
+            outputs.append(_SearchOwners.apply(*values))
+        return torch.stack(outputs), 0
+
+
+def _search_missing(field: Tensor, x: Tensor, y: Tensor, start_x: int, start_y: int, missing: float,
+                    active: Tensor | None = None) -> Tensor:
+    """Gather the original FIFO owners; preserve field AD and zero coordinate tangents."""
+    owners = _SearchOwners.apply(field, x, y, start_x, start_y, missing, active)
+    values = field.reshape(-1)[owners.clamp_min(0)]
+    return torch.where(owners >= 0, values, missing)
 
 
 def _distance_weight(dx: Tensor, dy: Tensor, radius: float) -> Tensor:

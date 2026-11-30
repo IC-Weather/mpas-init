@@ -3,6 +3,7 @@
 import torch
 from torch import Tensor
 
+from mpas_init._cold_start import cold_start_zeros
 from mpas_init.gwd import CLASSIC_FIELDS
 from mpas_init.ugwp import UGWP_FIELDS
 
@@ -48,11 +49,12 @@ NATIVE_UNITS = {
 
 
 def initialize_native_noah(static_fields: dict[str, Tensor], dycore: dict[str, Tensor],
-                           landuse_name: str) -> dict[str, Tensor]:
+                           landuse_name: str, *, compact_defaults: bool = False) -> dict[str, Tensor]:
     """Keep prepared statics and the original explicitly declared no-input defaults.
 
     ``dz`` is the unused legacy zero field, not soil thickness or depth.
     Actual four-layer coordinates remain ``zs`` and ``dzs`` in the surface state.
+    Compact defaults are read-only serialization buffers; clone before mutation.
     """
     if set(static_fields) != set(NATIVE_STATIC_DIMENSIONS):
         raise ValueError("incomplete native Noah static inventory")
@@ -71,7 +73,7 @@ def initialize_native_noah(static_fields: dict[str, Tensor], dycore: dict[str, T
     fields = dict(static_fields)
     for name, dimensions in NATIVE_ZERO_DIMENSIONS.items():
         shape = (rho.shape[0], 4) if name == "dz" else rho.shape if "nVertLevels" in dimensions else (rho.shape[0],)
-        fields[name] = rho.new_zeros(shape)
+        fields[name] = cold_start_zeros(rho, shape, compact=compact_defaults)
     ice, water = (24, 16) if landuse_name == "USGS" else (15, 17)
     fields["isice_lu"] = rho.new_tensor(ice, dtype=torch.int64)
     fields["iswater_lu"] = rho.new_tensor(water, dtype=torch.int64)

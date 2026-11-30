@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import math
 from numbers import Integral
 from pathlib import Path
 
@@ -11,6 +12,8 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from mpas_init._file_format import netcdf_format
+from mpas_init._netcdf_schema import reserve_header
 from mpas_init.mesh import GlobalStatic
 from mpas_init.mesh import _validate_surface, _validate_climatology, _validate_soil_temperature, _validate_classic_gwd, _validate_ugwp, CLASSIC_GWD_UNITS, UGWP_UNITS
 from mpas_init.diagnostics import DIAGNOSTIC_FIELDS
@@ -36,6 +39,7 @@ FIELD_DIMENSIONS = {
     "edgeNormalVectors": ("nEdges", "R3"), "localVerticalUnitVectors": ("nCells", "R3"),
     "cellTangentPlane": ("nCells", "TWO", "R3"), "coeffs_reconstruct": ("nCells", "maxEdges", "R3"),
 }
+_HEADER_RESERVE_THRESHOLD = 256 * 1024**2
 SURFACE_DIMENSIONS = {
     **{name: ("Time", "nCells", "nSoilLevels") for name in ("tslb", "smois", "sh2o", "zs", "dzs")},
     **{name: ("Time", "nCells") for name in
@@ -44,6 +48,19 @@ SURFACE_DIMENSIONS = {
 }
 DIAGNOSTIC_DIMENSIONS = {name: ("Time", "nCells", "nVertLevels") if name == "relhum" else ("Time", "nCells")
                           for name in ("relhum", "t2m", "rh2", "q2", "u10", "v10")}
+
+
+def _write_tensor(variable, value, *, record=False, max_bytes=16 * 1024**2):
+    """Bound host and contiguous copies, including expanded constant fields."""
+    if value.ndim == 0:
+        variable[...] = value.detach().cpu().numpy()
+        return
+    row_bytes = math.prod(value.shape[1:]) * max(value.element_size(), variable.dtype.itemsize)
+    rows = max(1, max_bytes // max(1, row_bytes))
+    for begin in range(0, value.shape[0], rows):
+        block = slice(begin, begin + rows)
+        array = np.ascontiguousarray(value[block].detach().cpu().numpy())
+        variable[(0, block) if record else block] = array
 
 
 def inventory_record(fields, source, ic_path):
@@ -232,9 +249,12 @@ def write_dycore(path: str | Path, fields: dict[str, Tensor], static: GlobalStat
     stamp = valid_time.strftime("%Y-%m-%d_%H:%M:%S")
     path = Path(path)
     # NetCDF NC_NOCLOBBER protects existing user files, including a sole previous result.
-    dataset = Dataset(path, "w", clobber=False, format="NETCDF3_64BIT_OFFSET")
+    dataset = Dataset(path, "w", clobber=False, format=netcdf_format(fields))
     try:
         with dataset as ds:
+            # Every variable is written completely. Define the entire schema first
+            # so classic NetCDF never relocates populated records or arrays.
+            ds.set_fill_off()
             for name in sorted({dim for dims in dimensions.values() for dim in dims} | {"Time", "StrLen"}):
                 ds.createDimension(name, None if name == "Time" else sizes[name])
             ds.setncatts({"model_name": "mpas", "core_name": "init_atmosphere", "Conventions": "MPAS",
@@ -287,16 +307,17 @@ def write_dycore(path: str | Path, fields: dict[str, Tensor], static: GlobalStat
                 if ugwp_polar_extension is not None:
                     ds.mpas_init_ugwp_polar_extension, ds.mpas_init_ugwp_polar_directional_convention = ugwp_polar_extension
             real_storage = "f4" if fields["rho"].dtype == torch.float32 else "f8"
+            # Keep the frozen small-file layout. Large files need padding to
+            # prevent netCDF-C from relocating unwritten arrays during schema growth.
+            header_pending = sum(value.numel() * 8 for value in fields.values()) > _HEADER_RESERVE_THRESHOLD
             for name, value in fields.items():
                 dims = dimensions[name]
-                # Native stream reindexing writes zero in unused global connectivity slots.
-                if name in ("cellsOnCell", "edgesOnCell", "verticesOnCell", "edgesOnEdge"):
-                    counts = fields["nEdgesOnEdge" if name == "edgesOnEdge" else "nEdgesOnCell"]
-                    active = torch.arange(value.shape[-1], device=value.device)[None, :] < counts[:, None]
-                    value = torch.where(active, value, 0)
                 analyzed_surface_field = ufs_surface is not None and name in UFS_SURFACE_SOURCES
                 original_ufs_tracer = ufs_static is not None and name in ("o3mr", "sgs_tke")
                 variable = ds.createVariable(name, "f4" if analyzed_surface_field or original_ufs_tracer else real_storage if value.is_floating_point() else "i4", dims)
+                if header_pending and "Time" not in dims:
+                    reserve_header(ds)
+                    header_pending = False
                 if native is not None:
                     variable.units = NATIVE_UNITS.get(name, "unitless")
                 if tracers is not None and name in UFS_TRACER_FIELDS:
@@ -312,25 +333,34 @@ def write_dycore(path: str | Path, fields: dict[str, Tensor], static: GlobalStat
                         variable.mpas_init_mass_basis = "moist_air"
                 if ufs_static is not None and name in UFS_STATIC_FIELDS:
                     variable.units = (CLASSIC_GWD_UNITS | UGWP_UNITS)[name]
-                array = value.detach().cpu().numpy()
-                variable[:] = array[None] if dims and dims[0] == "Time" else array
             if native is not None:
                 classification = np.full(64, b" ", dtype="S1")
                 encoded = landuse_name.encode("ascii")
                 classification[:len(encoded)] = np.frombuffer(encoded, dtype="S1")
                 variable = ds.createVariable("mminlu", "S1", ("StrLen",))
-                variable[:] = classification
                 variable.units = "unitless"
             chars = np.full(64, b" ", dtype="S1")
             chars[:len(stamp)] = np.frombuffer(stamp.encode("ascii"), dtype="S1")
-            ds.createVariable("initial_time", "S1", ("StrLen",))[:] = chars
-            ds.createVariable("xtime", "S1", ("Time", "StrLen"))[0] = chars
+            ds.createVariable("initial_time", "S1", ("StrLen",))
+            ds.createVariable("xtime", "S1", ("Time", "StrLen"))
             if native is not None:
                 ds["initial_time"].units = "YYYY-MM-DD_hh:mm:ss"
                 ds["xtime"].units = "YYYY-MM-DD_hh:mm:ss"
             time = ds.createVariable("Time", real_storage, ("Time",))
             time.units = "seconds since " + valid_time.strftime("%Y-%m-%d %H:%M:%S")
             time.calendar = "gregorian"
+            for name, value in fields.items():
+                # Native stream reindexing writes zero in unused global connectivity slots.
+                if name in ("cellsOnCell", "edgesOnCell", "verticesOnCell", "edgesOnEdge"):
+                    counts = fields["nEdgesOnEdge" if name == "edgesOnEdge" else "nEdgesOnCell"]
+                    active = torch.arange(value.shape[-1], device=value.device)[None, :] < counts[:, None]
+                    value = torch.where(active, value, 0)
+                dims = dimensions[name]
+                _write_tensor(ds[name], value, record=bool(dims and dims[0] == "Time"))
+            if native is not None:
+                ds["mminlu"][:] = classification
+            ds["initial_time"][:] = chars
+            ds["xtime"][0] = chars
             time[0] = 0.0
     except BaseException:
         path.unlink(missing_ok=True)

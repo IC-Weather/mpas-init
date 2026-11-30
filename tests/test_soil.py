@@ -40,9 +40,10 @@ def test_missing_sequence_continuous_field_and_coordinate_derivatives():
     assert torch.isfinite(derivative).all() and derivative[1, 3] == 1
 
 
-def test_search_omits_resolved_and_inactive_targets(monkeypatch):
+@pytest.mark.parametrize("dtype", (torch.float32, torch.float64))
+def test_search_omits_resolved_and_inactive_targets(monkeypatch, dtype):
     import mpas_init.horizontal as horizontal
-    field = torch.arange(100, dtype=torch.float64).reshape(10, 10) + 250
+    field = torch.arange(100, dtype=dtype).reshape(10, 10) + 250
     field[3:8, 3:8] = 0
     field.requires_grad_()
     x, y = field.new_tensor([1.2, 5.2, 8.2]), field.new_tensor([1.4, 5.4, 8.4])
@@ -52,12 +53,19 @@ def test_search_omits_resolved_and_inactive_targets(monkeypatch):
         calls.append(kwargs["active"].clone())
         return original(*args, **kwargs)
     monkeypatch.setattr(horizontal, "_search_missing", observed)
+    priority, query_rows = horizontal._bfs_priority, []
+    def counted_priority(dx, dy, width):
+        query_rows.append(dx.shape[0])
+        return priority(dx, dy, width)
+    monkeypatch.setattr(horizontal, "_bfs_priority", counted_priority)
     result = four_point_sequence(field, x, y, weighted16=False, sixteen=True, active=active)
     torch.testing.assert_close(calls[-1], torch.tensor([False, True, False]), rtol=0, atol=0)
+    assert sum(query_rows) == 2, "only one unresolved target may enter the two FIFO priority calculations"
     expected = original(field, x[1:2], y[1:2], 0, 0, 0.)
     torch.testing.assert_close(result[1:2], expected, rtol=0, atol=0)
     assert result[2] == 0
     for mask in (active, torch.zeros_like(active)):
+        query_rows.clear()
         evaluate = lambda value: four_point_sequence(value, x, y, weighted16=False, sixteen=True, active=mask)
         value, tangent = torch.func.jvp(evaluate, (field,), (torch.ones_like(field),))
         gradient, = torch.autograd.grad(value.sum(), field)
@@ -65,6 +73,7 @@ def test_search_omits_resolved_and_inactive_targets(monkeypatch):
         assert tangent[~mask].count_nonzero() == 0
         if not mask.any():
             assert value.count_nonzero() == gradient.count_nonzero() == 0
+            assert sum(query_rows) == 0
     with pytest.raises(ValueError, match="active mask"):
         four_point_sequence(field, x, y, active=torch.ones(3))
 

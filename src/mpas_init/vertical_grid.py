@@ -106,8 +106,10 @@ def vertical_grid(terrain: Tensor, mesh: GlobalConnectivity, zw: Tensor, *,
     ah = torch.where(zw < 30000.0, square * square * square, 0.0)
     surfaces = [terrain]
     if smooth_surfaces:
+        # A scalar numerator uses reciprocal multiplication instead of source division.
         sm0 = torch.maximum(terrain.new_tensor(0.01),
-                            0.125 * torch.minimum(terrain.new_tensor(1.0), 3000.0 / mesh.mean_dc()))
+                            0.125 * torch.minimum(terrain.new_tensor(1.0),
+                                                  terrain.new_tensor(3000.0) / mesh.mean_dc()))
         ratio = 3.0 * zw / zw[-1]
         factor = (_single_surface_factor(ratio) if zw.dtype == torch.float32
                   else torch.minimum(ratio ** 2.0, zw.new_tensor(1.0)))

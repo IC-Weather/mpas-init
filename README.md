@@ -105,6 +105,18 @@ mpas-init --profile native-noah \
 
 `python -m mpas_init` is equivalent to `mpas-init`. The output file must not exist.
 
+For several dates on the same mesh, repeat `--valid` and `--output` in one invocation:
+
+```sh
+mpas-init --source forecast.nc --static mesh.static.nc \
+  --valid 2024-05-21T00:00:00Z --output init-00.nc \
+  --valid 2024-05-21T06:00:00Z --output init-06.nc
+```
+
+This prepares target geometry once and reads fresh meteorology for each date. Use the same
+profile and input options as for a single date. If requested, repeat `--inventory` for each output.
+The command checks all output paths before initialization; it never overwrites an existing file.
+
 Each input group can span several files and use its own grid:
 
 | Option | Content |
@@ -135,6 +147,9 @@ set the target vertical grid.
 All profiles are cold starts. They contain no analyzed cloud condensate. `--inventory report.json`
 also writes a JSON summary of dry-air and water totals for the new state; it never changes the
 initial condition.
+
+Large variables automatically select the CDF-5 (`NETCDF3_64BIT_DATA`) container instead of CDF-2.
+The model's NetCDF reader must support CDF-5. Fields and precision do not change.
 
 ## Python API
 
@@ -170,6 +185,11 @@ write_dycore("dycore.nc", fields, static, source.valid_time)
 `mpas_init/__main__.py` composes the complete profiles the same way. For several dates on one mesh, call `prepare_dycore_geometry(static)` once and pass it as `geometry=` to
 `initialize_dycore`.
 
+The API returns independent writable cold-start constant fields by default. The CLI uses compact,
+read-only constant buffers and bounded output copies. API callers can request this allocation policy
+with `compact_defaults=True` in `initialize_dycore`, `initialize_native_noah` and
+`initialize_ufs_tracers`. Clone a compact field before modifying it.
+
 ## Limits
 
 - Global meshes only. Regional meshes and lateral boundary conditions are not supported.
@@ -178,13 +198,18 @@ write_dycore("dycore.nc", fields, static, source.valid_time)
   read; convert them to one of the supported grids first.
 - Interpolation is not mass-conserving. The inventory report shows the totals of the result but does
   not correct them.
+- Eager derivatives are supported. Inductor execution and compiled derivatives are not qualified;
+  Dynamo capture checks do not establish either claim.
 
 ## Tests
 
 ```sh
 pip install '.[test,grib]'
-pytest -q
+pytest -q -m 'not compiler'
 ```
 
 The tests build their own small synthetic inputs and need no network or external data. GRIB tests
 skip when ecCodes is unavailable.
+
+`pytest -q -m compiler` runs experimental compiler checks separately. These checks are not a
+qualification of compiled initialization or compiled derivatives.
