@@ -86,9 +86,12 @@ def main() -> None:
     parser.add_argument("--ufs-surface-mapping", type=Path, help="JSON mapping from analyzed physical quantities to source variables")
     parser.add_argument("--ufs-surface-polar-extension", choices=("reject", "clamp"), default="reject",
                         help="Reject uncovered polar targets, or explicitly clamp to the nearest source latitude")
+    parser.add_argument("--constants", choices=("mpas", "ufs"),
+                        help="Constants of the model that reads the file (default: ufs for --profile ufs-ms, otherwise mpas)")
     parser.add_argument("--levels", type=int, default=55)
     parser.add_argument("--top", type=float, default=30000.0)
     args = parser.parse_args()
+    args.constants = args.constants or ("ufs" if args.profile == "ufs-ms" else "mpas")
     if args.profile == "native-noah" and (not args.surface_source or not args.near_surface_source or args.ozone_source):
         parser.error("--profile native-noah requires --surface-source and --near-surface-source, without --ozone-source")
     if args.profile == "ufs-ms" and not all((args.surface_source, args.near_surface_source, args.ozone_source, args.ufs_surface_source)):
@@ -149,7 +152,7 @@ def _initialize_case(args, static, geometry):
     source = read_atmosphere(args.source, mapping, include_relative_humidity=args.near_surface_source is not None,
                              hybrid_convention=args.hybrid_convention, **selection)
     fields = initialize_dycore(source, static, n_levels=args.levels, model_top=args.top,
-                               geometry=geometry, compact_defaults=True)
+                               geometry=geometry, compact_defaults=True, constants=args.constants)
     surface, surface_declarations = None, None
     if args.surface_source:
         mapping = json.loads(args.surface_mapping.read_text()) if args.surface_mapping else None
@@ -175,7 +178,7 @@ def _initialize_case(args, static, geometry):
         ozone = read_ozone(args.ozone_source, mapping, hybrid_convention=args.ozone_hybrid_convention, **selection)
         tracers = initialize_ufs_tracers(ozone, source, fields,
                                          extension=args.ozone_extension, polar_extension=args.ozone_polar_extension,
-                                         negative_source=args.ozone_negative_source, compact_defaults=True)
+                                         negative_source=args.ozone_negative_source, compact_defaults=True, constants=args.constants)
     native, landuse_name = None, None
     if args.profile in ("native-noah", "ufs-ms"):
         profile_static, landuse_name = read_native_noah_static(args.static)
@@ -208,7 +211,7 @@ def _initialize_case(args, static, geometry):
                   native=native, landuse_name=landuse_name,
                   ufs_surface=ufs_surface, ufs_surface_polar_extension=args.ufs_surface_polar_extension, ufs_static=ufs_static,
                   ufs_surface_declarations=ufs_surface_declarations, surface_declarations=surface_declarations,
-                  ugwp_polar_extension=ugwp_polar_extension,
+                  ugwp_polar_extension=ugwp_polar_extension, constants=args.constants,
                   source_vertical_convention=source.vertical_convention,
                   source_forecast_identity=(source.reference_time, source.lead, source.member)
                   if source.member is not None or any(value is not None for value in selection.values()) else None)

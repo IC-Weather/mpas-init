@@ -83,11 +83,12 @@ def prepare_dycore_geometry(static: GlobalStatic, *, n_levels: int = 55,
 def initialize_dycore(source: PressureLevelSource, static: GlobalStatic, *,
                        n_levels: int = 55, model_top: float = 30000.0,
                        geometry: DycoreGeometry | None = None,
-                       compact_defaults: bool = False) -> dict[str, Tensor]:
+                       compact_defaults: bool = False, constants: str = "mpas") -> dict[str, Tensor]:
     """Build dycore fields; compact defaults are read-only serialization buffers.
 
     The default retains independent writable cold-start fields. Clone a compact
     field before mutation. Surface/soil and coupled physics are not claimed.
+    constants must name the set of the forecast model: "mpas", or "ufs" for ufs-ms.
     """
     if n_levels < 3 or not 0 < model_top <= 30000.0:
         raise ValueError("requires at least three levels and a model top within (0, 30000] m")
@@ -98,7 +99,7 @@ def initialize_dycore(source: PressureLevelSource, static: GlobalStatic, *,
     state = pressure_level_state(source.fields, source.pressure, source.latitude, source.longitude,
                                   f["latCell"], f["lonCell"], grid, grid_type=source.grid_type,
                                   field_grids=source.field_grids, row_counts=source.row_counts,
-                                  field_surface_pressure=source.field_surface_pressure)
+                                  field_surface_pressure=source.field_surface_pressure, constants=constants)
     wind = pressure_level_wind(source.fields, source.latitude, source.longitude,
                                f["latCell"], f["lonCell"], f["latEdge"], f["lonEdge"],
                                f["angleEdge"], mesh.cells_on_edge, grid["zgrid"], grid_type=source.grid_type,

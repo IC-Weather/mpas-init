@@ -109,7 +109,7 @@ def write_dycore(path: str | Path, fields: dict[str, Tensor], static: GlobalStat
                   source_forecast_identity: tuple[datetime, timedelta, int | None] | None = None,
                   ugwp_polar_extension: tuple[str, str] | None = None,
                   ufs_surface_declarations: dict[str, dict[str, str | None]] | None = None,
-                  surface_declarations: dict[str, dict[str, str | None]] | None = None) -> None:
+                  surface_declarations: dict[str, dict[str, str | None]] | None = None, constants: str = "mpas") -> None:
     """Write a new file exclusively; reject partial or nonfinite field inventories."""
     if surface_declarations and (surface is None or not isinstance(surface_declarations, dict)):
         raise ValueError("surface source declarations require surface output")
@@ -266,6 +266,8 @@ def write_dycore(path: str | Path, fields: dict[str, Tensor], static: GlobalStat
                                                 + ("-tracer" if tracers is not None else "")
                                                 + ("-prefix" if surface is not None or diagnostics is not None or tracers is not None else "")),
                           "history": "mpas-init PyTorch pressure-level initialization"})
+            if constants != "mpas":
+                ds.mpas_init_constants = constants
             if source_vertical_convention is not None:
                 ds.mpas_init_source_vertical_convention = source_vertical_convention
                 ds.mpas_init_source_height_reconstruction = "ECMWF published vapour-only hydrostatic approximation; condensate loading and nonhydrostatic effects omitted"

@@ -16,6 +16,7 @@ import mpas_init
     ([], 2, "required"),
     (["prepare"], 2, "required"),
     (["--profile", "native-noah"], 2, "requires --surface-source and --near-surface-source"),
+    (["--constants", "ncar"], 2, "invalid choice"),
     (["--ozone-polar-extension", "clamp"], 2, "requires --ozone-source"),
 ))
 def test_cli_help_and_argument_errors_without_site_packages(tmp_path, arguments, code, message):
