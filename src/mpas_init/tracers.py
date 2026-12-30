@@ -4,20 +4,21 @@ import torch
 from torch import Tensor
 
 from mpas_init._cold_start import cold_start_zeros
+from mpas_init.balance import CONSTANTS
 from mpas_init.netcdf import OzoneSource, PressureLevelSource, same_forecast_identity
 
 
 UFS_TRACER_FIELDS = frozenset(("o3mr", "ni", "nr", "sgs_tke"))
 
 
-def mpas_layer_pressure(rho: Tensor, theta: Tensor, qv: Tensor) -> Tensor:
+def mpas_layer_pressure(rho: Tensor, theta: Tensor, qv: Tensor, *, constants: str = "mpas") -> Tensor:
     """Original UFS preparation equation of state, using native dry density."""
     if rho.shape != theta.shape or rho.shape != qv.shape:
         raise ValueError("MPAS thermodynamic shapes differ")
     torch._assert_async((torch.isfinite(rho) & (rho > 0)).all(), "invalid native dry density")
     torch._assert_async((torch.isfinite(theta) & (theta > 0)).all(), "invalid native potential temperature")
     torch._assert_async((torch.isfinite(qv) & (qv >= 0)).all(), "invalid native water-vapor mixing ratio")
-    rd, rv, cp, p0 = 287.0, 461.6, 3.5 * 287.0, 1.0e5
+    rd, rv, cp, p0 = CONSTANTS[constants].rgas, CONSTANTS[constants].rv, CONSTANTS[constants].cp, 1.0e5
     theta_m = theta * (1.0 + (rv / rd) * qv)
     exner = (rho * rd * theta_m / p0) ** (rd / (cp - rd))
     pressure = rho * rd * theta_m * exner
@@ -107,7 +108,8 @@ def vertical_log_pressure(pressure: Tensor, profiles: Tensor, target: Tensor, *,
 
 def initialize_ufs_tracers(source: OzoneSource, atmosphere: PressureLevelSource,
                             dycore: dict[str, Tensor], *, extension: str = "reject", polar_extension: str = "reject",
-                            negative_source: str = "reject", compact_defaults: bool = False) -> dict[str, Tensor]:
+                            negative_source: str = "reject", compact_defaults: bool = False,
+                            constants: str = "mpas") -> dict[str, Tensor]:
     """Add native dry-air ozone, zero ni/nr, and the original float32 MYNN seed.
 
     This is the existing R4 no-analyzed-cloud cold-start contract, not a complete
@@ -116,6 +118,7 @@ def initialize_ufs_tracers(source: OzoneSource, atmosphere: PressureLevelSource,
     Explicit legacy source policy preserves signed source samples, as the original
     adapter does. Both policies require finite, nonnegative initialized ozone.
     Compact defaults are read-only serialization buffers; clone before mutation.
+    constants names the set that balanced the dycore fields.
     """
     if negative_source not in ("reject", "legacy"):
         raise ValueError("ozone negative source policy must be reject or legacy")
@@ -180,7 +183,7 @@ def initialize_ufs_tracers(source: OzoneSource, atmosphere: PressureLevelSource,
         raise ValueError("ozone requires an explicit dry_air or moist_air mass basis")
     for name in ("qc", "qr", "qi", "qs", "qg"):
         torch._assert_async((dycore[name] == 0).all(), "R4 cold-start tracer prefix requires the no-analyzed-cloud profile")
-    pressure = mpas_layer_pressure(dycore["rho"], dycore["theta"], dycore["qv"])
+    pressure = mpas_layer_pressure(dycore["rho"], dycore["theta"], dycore["qv"], constants=constants)
     if (dycore["latCell"].ndim != 1 or dycore["lonCell"].shape != dycore["latCell"].shape
             or pressure.ndim != 2 or pressure.shape[0] != dycore["latCell"].numel()):
         raise ValueError("ozone target coordinates must match MPAS columns")

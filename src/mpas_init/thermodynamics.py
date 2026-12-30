@@ -84,7 +84,8 @@ def pressure_level_state(fields: dict[str, Tensor], pressure_levels: Tensor,
                           grid_type: str = "regular_latlon",
                           field_grids: dict[str, HorizontalGrid] | None = None,
                           row_counts: Tensor | None = None,
-                          field_surface_pressure: dict[str, Tensor] | None = None) -> dict[str, Tensor]:
+                          field_surface_pressure: dict[str, Tensor] | None = None,
+                          constants: str = "mpas") -> dict[str, Tensor]:
     """Interpolate complete earth-relative fields and apply MPAS discrete balance.
 
     Pressure uses either a level vector or a collocated 3-D full-level grid.
@@ -106,5 +107,5 @@ def pressure_level_state(fields: dict[str, Tensor], pressure_levels: Tensor,
     logp = log_pressure_columns(pressure_levels, x, y, height.shape[-1], row_counts=row_counts)
     pressure = _exp(interpolate_height(height, torch.gather(logp, -1, order), midpoint, "linear"))
     state = hydrostatic_state(temperature, pressure, qv,
-                               *(grid[name] for name in ("zgrid", "zz", "fzm", "fzp", "dzu", "rdzw")))
+                               *(grid[name] for name in ("zgrid", "zz", "fzm", "fzp", "dzu", "rdzw")), constants=constants)
     return {**state, "qv": qv}

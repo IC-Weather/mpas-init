@@ -144,6 +144,19 @@ set the target vertical grid.
 | `native-noah` | The complete native MPAS four-layer Noah cold-start file (149 variables); needs surface and near-surface input |
 | `ufs-ms` | The complete cold-start file for the ufs-ms-torch forecast model, MPAS dynamics with GFS physics (191 variables); needs surface, near-surface, ozone and UFS surface input |
 
+`--constants` selects the gas constants, heat capacities and gravity of the hydrostatic balance. They must be those
+of the model that reads the file, because the model diagnoses pressure from density and potential temperature:
+
+| `--constants` | Rd, cp, Rv, g | Default for |
+| --- | --- | --- |
+| `mpas` | 287.0, 1004.5, 461.6, 9.80616 | `prefix`, `native-noah` |
+| `ufs` | 287.05, 1004.6, 461.5, 9.80665 | `ufs-ms` |
+
+A file with other constants than `mpas` records them in the global attribute `mpas_init_constants`. `ufs-ms` files
+without this attribute come from version 0.1.1 or earlier and have the `mpas` balance; ufs-ms-torch then starts with
+about 24 Pa too much surface pressure. Use `--constants mpas` to reproduce them. In the Python API, pass
+`constants="ufs"` to `initialize_dycore`, `initialize_ufs_tracers` and `write_dycore`.
+
 All profiles are cold starts. They contain no analyzed cloud condensate. `--inventory report.json`
 also writes a JSON summary of dry-air and water totals for the new state; it never changes the
 initial condition.

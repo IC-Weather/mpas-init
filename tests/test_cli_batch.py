@@ -51,6 +51,23 @@ def test_batch_reuses_geometry_and_matches_independent_dates(tmp_path, monkeypat
         assert a['zgrid'][:].tobytes() == b['zgrid'][:].tobytes()
 
 
+def test_constants_option_changes_only_the_thermodynamic_state_and_is_recorded(tmp_path, monkeypatch):
+    _, static = case(tmp_path)
+    write_static(tmp_path / 'static.nc', static)
+    outputs = {}
+    for name, options in (('default', []), ('mpas', ['--constants', 'mpas']), ('ufs', ['--constants', 'ufs'])):
+        outputs[name] = tmp_path / (name + '.nc')
+        monkeypatch.setattr(sys, 'argv', ['mpas-init', '--levels', '3', '--source', str(tmp_path / 'source.nc'), '--static',
+                                          str(tmp_path / 'static.nc'), '--output', str(outputs[name]), *options])
+        main()
+    assert outputs['default'].read_bytes() == outputs['mpas'].read_bytes()
+    with Dataset(outputs['mpas']) as a, Dataset(outputs['ufs']) as b:
+        assert 'mpas_init_constants' not in a.ncattrs() and b.mpas_init_constants == 'ufs'
+        changed = {name for name in a.variables if a[name][:].tobytes() != b[name][:].tobytes()}
+        assert {'rho', 'theta', 'rho_base', 'theta_base', 'surface_pressure'} <= changed
+        assert changed <= {'rho', 'theta', 'rho_base', 'theta_base', 'surface_pressure', 'precipw', 'w'}
+
+
 @pytest.mark.parametrize('defect', ('count', 'duplicate', 'existing_second', 'inventory_count', 'inventory_alias'))
 def test_batch_preflight_finishes_before_imports_or_first_output(tmp_path, defect):
     first, second = tmp_path / 'first.nc', tmp_path / 'second.nc'
